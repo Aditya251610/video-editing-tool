@@ -1,0 +1,35 @@
+# FastAPI + Server
+fastapi
+uvicorn[standard]
+
+# Redis Queue
+rq
+redis
+
+# S3 / MinIO
+boto3
+
+# FFmpeg + Media Processing
+ffmpeg-python
+pydub
+opencv-python
+
+# Gemini API
+google-generativeai
+
+# Database
+sqlalchemy
+psycopg2-binary
+alembic
+
+# Request/Response handling
+python-multipart
+pydantic
+pydantic-settings
+
+# Utilities
+requests
+numpy
+python-dotenv
+loguru
+AIzaSyB9CUJ_uPk_MOp_DAyKDsZImI81rUGd_nQ

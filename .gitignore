@@ -1,0 +1,66 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+
+# Pytest
+.pytest_cache/
+
+# Editor and OS files
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+
+# Logs and temp
+*.log
+logs/
+temp_files/
+tmp/
+
+# Database files
+*.sqlite3
+*.db
+
+# Secrets and credentials
+.env
+.env.*
+secrets.yml
+credentials.yml
+*.pem
+*.key
+id_rsa
+id_rsa.pub
+
+# AWS / cloud credentials
+aws_credentials
+aws_credentials/*
+.aws/
+
+# S3 / object storage local caches
+.s3cache/
+
+# Certificates and bundles
+*.crt
+*.cer
+*.pem
+
+# macOS
+.DS_Store
+
+# Ignore local config files that may contain secrets
+config/*.local.yml
+config/*.secret.yml
+
