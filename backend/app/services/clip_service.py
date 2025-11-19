@@ -45,7 +45,29 @@ class ClipService:
 
             local_video_path = f"{self.settings.TEMP_DIR}/{video_id}/input.mp4"
             if not os.path.exists(local_video_path):
-                return {"error": "Local video file not found. Upload first."}
+                # Try to download from S3 using our helper (expects S3 key)
+                s3_key = f"videos/{video_id}/input.mp4"
+                try:
+                    from app.services.s3_service import download_file
+                    os.makedirs(os.path.dirname(local_video_path), exist_ok=True)
+                    download_file(s3_key, local_video_path)
+                except Exception:
+                    # fallback: if video.s3_path is a presigned URL, stream it
+                    if getattr(video, "s3_path", None):
+                        try:
+                            import requests
+                            os.makedirs(os.path.dirname(local_video_path), exist_ok=True)
+                            with requests.get(video.s3_path, stream=True, timeout=60) as r:
+                                r.raise_for_status()
+                                with open(local_video_path, "wb") as fh:
+                                    for chunk in r.iter_content(chunk_size=8192):
+                                        if chunk:
+                                            fh.write(chunk)
+                        except Exception as e:
+                            logger.error(f"Failed to fetch local video for clipping: {e}")
+                            return {"error": "Local video file not found. Upload first."}
+                    else:
+                        return {"error": "Local video file not found. Upload first."}
 
             output_name = _unique_filename("clip", "mp4")
             local_clip = cut_video_segment(local_video_path, start, end, output_filename=output_name)

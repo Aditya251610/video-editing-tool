@@ -3,7 +3,10 @@ from logging.config import fileConfig
 from sqlalchemy import engine_from_config
 from sqlalchemy import pool
 from app.db.base import Base
+# Ensure all model modules are imported so `Base.metadata` includes their tables
+# This allows `alembic revision --autogenerate` to detect new/changed models.
 from app.models.video import Video
+from app.models.job import Job
 
 from alembic import context
 

@@ -3,12 +3,11 @@ import json
 import logging
 from typing import Dict, Any, Optional
 
-from google import genai
-
 from app.core.config import get_settings
 from app.core.logger import get_logger
 from app.services.ffmpeg_service import extract_audio
 from app.services.s3_service import upload_file
+from app.core.gemini_client import GeminiClient
 
 settings = get_settings()
 logger = get_logger("emotion_service")
@@ -24,7 +23,7 @@ class EmotionService:
 
     def __init__(self):
         try:
-            self.client = genai.Client(api_key=settings.GEMINI_API_KEY)
+            self.gemini = GeminiClient()
             logger.info("✓ Gemini Emotion Client initialized")
         except Exception as e:
             logger.error(f"Failed to init Gemini Emotion client: {e}")
@@ -32,7 +31,7 @@ class EmotionService:
 
     def analyze_emotions_from_audio(self, audio_path: str) -> Optional[Dict[str, Any]]:
         """
-        Send audio file to Gemini for emotion analysis.
+        Send audio file to Gemini for emotion analysis using the GeminiClient wrapper.
         Returns parsed JSON or None.
         """
 
@@ -40,37 +39,14 @@ class EmotionService:
             logger.error(f"Audio file missing: {audio_path}")
             return None
 
-        prompt = """
-You are an AI engine performing emotional analysis on spoken audio.
-Return ONLY valid JSON.
-
-Schema:
-{
-  "emotions": [
-    {
-      "start_time": float,
-      "end_time": float,
-      "emotion": "happy|sad|excited|angry|neutral|fearful|surprised",
-      "intensity": "low|medium|high"
-    }
-  ]
-}
-"""
-
         try:
-            # Upload audio file
-            uploaded = self.client.files.upload(file=audio_path)
-
-            response = self.client.models.generate_content(
-                model="gemini-2.5-pro",
-                contents=[prompt, uploaded]
-            )
-
-            text = response.text
-            data = json.loads(text)
-            logger.info("✓ Emotion timeline JSON received")
-            return data
-
+            result = self.gemini.analyze_audio_file(audio_path)
+            if isinstance(result, dict) and not result.get("error"):
+                logger.info("✓ Emotion timeline JSON received")
+                return result
+            else:
+                logger.error(f"Gemini returned error or invalid JSON: {result}")
+                return None
         except Exception as e:
             logger.error(f"Emotion analysis failed: {e}")
             return None

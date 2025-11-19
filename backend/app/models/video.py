@@ -14,6 +14,7 @@ class Video(Base):
     s3_path = Column(String, nullable=False)
     uploaded_at = Column(DateTime, default=datetime.utcnow)
     status = Column(String, default="uploaded")
+    transcript = Column(String, nullable=True)
 
     # Relationship to timelines (back_populates declared on Timeline.video)
     timeline = relationship("Timeline", back_populates="video", cascade="all, delete-orphan")

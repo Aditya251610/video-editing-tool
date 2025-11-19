@@ -1,30 +1,63 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
-from typing import List
+from typing import List, Optional
+from uuid import UUID
+from datetime import datetime
 
 from app.db.session import get_db
 from app.models.job import Job
 from pydantic import BaseModel
+from sqlalchemy.exc import ProgrammingError, DatabaseError
+from app.core.logger import get_logger
+from app.workers.queue import enqueue_job
+
+# import known task entrypoints
+try:
+    from app.workers.tasks import (
+        task_transcribe_video,
+        task_generate_timeline,
+        task_full_pipeline,
+    )
+except Exception:
+    # tasks may not be importable in some test contexts; we'll handle at runtime
+    task_transcribe_video = None
+    task_generate_timeline = None
+    task_full_pipeline = None
+
+logger = get_logger("api.jobs")
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
 
 # Pydantic response schema
 class JobOut(BaseModel):
-    id: str
-    video_id: str
+    id: UUID
+    video_id: UUID
     task_name: str
     status: str
-    created_at: str
-    started_at: str | None = None
-    finished_at: str | None = None
-    result_path: str | None = None
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    result_path: Optional[str] = None
 
     class Config:
         orm_mode = True
 
 @router.get("/{video_id}", response_model=List[JobOut])
 def get_jobs_for_video(video_id: str, db: Session = Depends(get_db)):
-    jobs = db.query(Job).filter(Job.video_id == video_id).order_by(Job.created_at.desc()).all()
+    try:
+        jobs = db.query(Job).filter(Job.video_id == video_id).order_by(Job.created_at.desc()).all()
+    except ProgrammingError as e:
+        # Likely the jobs table (or migrations) haven't been applied yet.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "Database schema missing or not migrated: jobs table not found. "
+                "Run your migrations (e.g. `alembic upgrade head`) and restart the server."
+            ),
+        )
+    except DatabaseError as e:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+
     if not jobs:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No jobs found for that video")
     return jobs
@@ -35,6 +68,24 @@ def start_job(video_id: str, task_name: str, db: Session = Depends(get_db)):
     db.add(job)
     db.commit()
     db.refresh(job)
+
+    # Attempt to enqueue a corresponding worker task when possible
+    try:
+        task_map = {
+            "transcription": task_transcribe_video,
+            "timeline_generation": task_generate_timeline,
+            "full_pipeline": task_full_pipeline,
+        }
+
+        task_fn = task_map.get(task_name)
+        if task_fn:
+            enqueue_job(task_fn, video_id)
+            logger.info(f"[API] Enqueued task {task_name} for video {video_id}")
+        else:
+            logger.debug(f"[API] No worker mapping for task '{task_name}'; created DB job only")
+    except Exception:
+        logger.exception("[API] Failed to enqueue background task")
+
     return job
 
 @router.patch("/{job_id}", response_model=JobOut)

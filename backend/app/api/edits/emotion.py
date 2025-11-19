@@ -5,6 +5,7 @@ import os
 from app.db.session import get_db
 from app.models.video import Video
 from app.services.emotion_service import EmotionService
+from app.services.s3_service import download_file
 from app.core.config import get_settings
 
 router = APIRouter(prefix="/edits/emotion", tags=["Emotion Analysis"])
@@ -28,8 +29,13 @@ def emotion_analysis(video_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, "Video not found")
 
     local_path = f"{settings.TEMP_DIR}/{video_id}/input.mp4"
+    # If the local temp file was removed after upload, attempt to download from S3
     if not os.path.exists(local_path):
-        raise HTTPException(400, "Local video file not found. Run upload step first.")
+        s3_key = f"videos/{video_id}/input.mp4"
+        try:
+            download_file(s3_key, local_path)
+        except Exception as e:
+            raise HTTPException(500, "Local video not present and failed to download from storage")
 
     result_url = service.process_emotion_for_video(local_path, video_id)
 

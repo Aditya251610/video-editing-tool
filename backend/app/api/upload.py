@@ -12,7 +12,9 @@ from app.db.session import get_db
 from app.models.video import Video
 from app.models.job import Job
 from app.db.schemas import UploadResponse
-from app.services.s3_service import upload_file
+from app.services.s3_service import upload_file, download_file
+from app.workers.queue import enqueue_job
+from app.workers.tasks import task_transcribe_video
 from app.core.config import get_settings
 from app.core.logger import get_logger
 
@@ -177,6 +179,13 @@ def upload_video(
         db.rollback()
         # Not fatal — upload succeeded and video row exists.
 
+    # Enqueue the transcription task so the worker picks it up
+    try:
+        enqueue_job(task_transcribe_video, video_id)
+        logger.info(f"[API] Enqueued transcription job for video {video_id}")
+    except Exception:
+        logger.exception(f"[API] Failed to enqueue transcription job for video {video_id}")
+
     # Optionally: cleanup temp files after upload
     try:
         # remove temp folder for this video
@@ -188,3 +197,25 @@ def upload_video(
 
     logger.info(f"Upload completed: video_id={video_id}, s3_key={s3_key}")
     return UploadResponse(video_id=video_id, message="Upload successful")
+
+
+@router.post("/fetch-local")
+def fetch_local(video_id: str, db: Session = Depends(get_db)):
+    """Download the uploaded video from S3 into the local TEMP_DIR so edit endpoints can operate.
+
+    This is useful in development since uploads cleanup temp files after a successful S3 upload.
+    """
+    video = db.query(Video).filter(Video.id == video_id).first()
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    temp_path = _safe_temp_path(video_id)
+    s3_key = f"videos/{video_id}/input.mp4"
+
+    try:
+        download_file(s3_key, str(temp_path))
+    except Exception as e:
+        logger.error(f"Failed to fetch local from S3 for {video_id}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to download from storage")
+
+    return {"video_id": video_id, "local_path": str(temp_path), "message": "Downloaded to temp"}
