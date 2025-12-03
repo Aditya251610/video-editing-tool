@@ -181,8 +181,17 @@ def upload_video(
 
     # Enqueue the transcription task so the worker picks it up
     try:
-        enqueue_job(task_transcribe_video, video_id)
-        logger.info(f"[API] Enqueued transcription job for video {video_id}")
+        rq_job = enqueue_job(task_transcribe_video, video_id)
+        logger.info(f"[API] Enqueued transcription job for video {video_id} (rq_id={getattr(rq_job, 'id', None)})")
+        try:
+            # mark DB job as enqueued so reenqueue scripts don't duplicate
+            if 'job' in locals():
+                job.status = 'enqueued'
+                db.add(job)
+                db.commit()
+        except Exception:
+            db.rollback()
+            logger.debug("Failed to update DB job status to enqueued; continuing")
     except Exception:
         logger.exception(f"[API] Failed to enqueue transcription job for video {video_id}")
 

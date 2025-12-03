@@ -39,14 +39,16 @@ class TranscriptionService:
         try:
             # Use GeminiClient wrapper which centralizes upload & prompt
             result = self.gemini.transcribe_audio_file(audio_path)
+            # If the Gemini client returned an error dict, raise so callers can handle/retry
             if isinstance(result, dict) and result.get("error"):
                 self.logger.error(f"Gemini transcription error: {result}")
-                return ""
-            return result
+                raise RuntimeError(f"Gemini transcription error: {result}")
+            return result or ""
 
         except Exception as e:
             self.logger.error(f"Transcription failed: {e}")
-            return ""
+            # propagate exception to allow tasks/worker to decide retry behavior
+            raise
 
     def process_transcription(self, video_local_path: str) -> dict:
         """
@@ -54,31 +56,34 @@ class TranscriptionService:
         2. Transcribe
         3. Return transcript dict
         """
+        # Extract audio
+        audio_path = self.extract_audio(video_local_path)
+
+        # Transcribe (may raise on Gemini errors)
+        transcript = None
         try:
-            audio_path = self.extract_audio(video_local_path)
             transcript = self.transcribe_audio(audio_path)
+        except Exception:
+            # propagate to caller; tasks will decide retry/failure
+            raise
 
-            # save transcript locally and upload to S3
+        # save transcript locally and upload to S3
+        transcript_url = None
+        try:
+            tmp_dir = os.path.dirname(audio_path) or self.settings.TEMP_DIR
+            os.makedirs(tmp_dir, exist_ok=True)
+            transcript_path = os.path.join(tmp_dir, "transcript.txt")
+            with open(transcript_path, "w", encoding="utf-8") as fh:
+                fh.write(transcript or "")
+
+            # upload transcript to S3
+            s3_key = f"transcripts/{os.path.basename(transcript_path)}"
             try:
-                tmp_dir = os.path.dirname(audio_path) or self.settings.TEMP_DIR
-                os.makedirs(tmp_dir, exist_ok=True)
-                transcript_path = os.path.join(tmp_dir, "transcript.txt")
-                with open(transcript_path, "w", encoding="utf-8") as fh:
-                    fh.write(transcript or "")
-
-                # upload transcript to S3
-                s3_key = f"transcripts/{os.path.basename(transcript_path)}"
-                try:
-                    transcript_url = upload_file(transcript_path, s3_key)
-                except Exception:
-                    transcript_url = None
-
-            except Exception as e:
-                self.logger.debug(f"Failed saving/uploading transcript: {e}")
+                transcript_url = upload_file(transcript_path, s3_key)
+            except Exception:
                 transcript_url = None
-
-            return {"transcript": transcript, "transcript_url": transcript_url}
-
         except Exception as e:
-            self.logger.error(f"Pipeline transcription failed: {e}")
-            return {"transcript": ""}
+            self.logger.debug(f"Failed saving/uploading transcript: {e}")
+            transcript_url = None
+
+        return {"transcript": transcript or "", "transcript_url": transcript_url}

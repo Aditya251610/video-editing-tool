@@ -165,16 +165,6 @@ class TimelineService:
             # 3) Persist to DB
             timeline_row = self.create_timeline_in_db(db, video_id, timeline_json)
 
-            # 4) (optional) update job row(s) for this video
-            try:
-                job_rows = db.query(Job).filter(Job.video_id == video_id).all()
-                for j in job_rows:
-                    j.status = "timeline_generated"
-                db.commit()
-            except Exception:
-                db.rollback()
-                self.logger.debug("No job rows updated or job update failed; continuing.")
-
             result.update({
                 "success": True,
                 "timeline_url": timeline_url,

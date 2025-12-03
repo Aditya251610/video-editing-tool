@@ -60,3 +60,16 @@ def enqueue_job(func, *args, queue_name: str = "default", **kwargs):
     except Exception:
         logger.info(f"[QUEUE] Enqueued job {getattr(job, 'id', '<unknown>')}")
     return job
+
+
+def enqueue_in(func, *args, delay_seconds: int = 60, queue_name: str = "default", **kwargs):
+    """Enqueue `func` to run after `delay_seconds` seconds."""
+    from datetime import timedelta
+
+    queue = get_queue(queue_name)
+    job = queue.enqueue_in(timedelta(seconds=delay_seconds), func, *args, **kwargs)
+    try:
+        logger.info(f"[QUEUE] Scheduled job {job.id} for task {getattr(func, '__name__', str(func))} in {delay_seconds}s")
+    except Exception:
+        logger.info(f"[QUEUE] Scheduled job {getattr(job, 'id', '<unknown>')}")
+    return job

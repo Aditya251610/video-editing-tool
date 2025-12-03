@@ -79,8 +79,15 @@ def start_job(video_id: str, task_name: str, db: Session = Depends(get_db)):
 
         task_fn = task_map.get(task_name)
         if task_fn:
-            enqueue_job(task_fn, video_id)
-            logger.info(f"[API] Enqueued task {task_name} for video {video_id}")
+            rq_job = enqueue_job(task_fn, video_id)
+            logger.info(f"[API] Enqueued task {task_name} for video {video_id} (rq_id={getattr(rq_job, 'id', None)})")
+            try:
+                job.status = 'enqueued'
+                db.add(job)
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.debug("Failed to update DB job status to enqueued; continuing")
         else:
             logger.debug(f"[API] No worker mapping for task '{task_name}'; created DB job only")
     except Exception:

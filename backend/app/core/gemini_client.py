@@ -22,11 +22,8 @@ class GeminiClient:
 
     def generate_text(self, prompt: str):
         try:
-            response = self.client.generate_content(
-                model="gemini-2.5-pro",
-                contents=prompt
-            )
-            return response.text
+            resp = self._with_retries(lambda: self.client.generate_content(model="gemini-2.5-pro", contents=prompt))
+            return getattr(resp, "text", None)
         except Exception as e:
             return self.error_handler(e, "generate_text")
 
@@ -89,18 +86,14 @@ class GeminiClient:
                 "[start_time -> end_time] Speaker X: text\n"
             )
 
-            uploaded = self.client.files.upload(file=audio_path)
-            response = self.client.models.generate_content(
-                model="gemini-2.5-pro",
-                contents=[prompt, uploaded]
-            )
+            # Upload and generate with retries
+            uploaded = self._with_retries(lambda: self.client.files.upload(file=audio_path))
+            response = self._with_retries(lambda: self.client.models.generate_content(model="gemini-2.5-pro", contents=[prompt, uploaded]))
 
             # Try to parse/clean text if it's JSON-wrapped or fenced
             text = getattr(response, "text", None)
             parsed = self._try_parse_json(text) if text else None
             if parsed is not None:
-                # If Gemini returned structured transcript JSON, try to extract a text field
-                # fall back to the raw text if not
                 if isinstance(parsed, dict):
                     return parsed.get("transcript", text)
             return text
@@ -254,11 +247,8 @@ Schema:
 }
 """
 
-            uploaded = self.client.files.upload(file=audio_path)
-            response = self.client.models.generate_content(
-                model="gemini-2.5-pro",
-                contents=[prompt, uploaded]
-            )
+            uploaded = self._with_retries(lambda: self.client.files.upload(file=audio_path))
+            response = self._with_retries(lambda: self.client.models.generate_content(model="gemini-2.5-pro", contents=[prompt, uploaded]))
 
             # Attempt several parsing strategies to handle SDK response shape variations
             tried_texts = []
@@ -386,10 +376,7 @@ Schema:
                 TRANSCRIPT:
                 {transcript}
             """
-            response = self.client.generate_content(
-                model="gemini-2.5-pro",
-                contents=prompt
-            )
+            response = self._with_retries(lambda: self.client.generate_content(model="gemini-2.5-pro", contents=prompt))
 
             text = getattr(response, "text", None)
             parsed = self._try_parse_json(text)
@@ -403,21 +390,45 @@ Schema:
     def safe_generate_json(self, prompt: str, retries: int = 3):
         for attempt in range(retries):
             try:
-                response = self.client.generate_content(
-                    model="gemini-2.5-pro",
-                    contents=prompt
-                )
+                response = self._with_retries(lambda: self.client.generate_content(model="gemini-2.5-pro", contents=prompt))
                 text = getattr(response, "text", None)
                 parsed = self._try_parse_json(text)
                 if parsed is not None:
                     return parsed
                 return json.loads(text)
-
             except Exception:
                 logger.warning(f"⚠ Invalid JSON attempt {attempt + 1}, retrying...")
 
         logger.error("❌ Failed: Gemini returned invalid JSON after retries")
         return None
+
+    def _with_retries(self, fn, max_attempts: int = 4, base_delay: float = 1.0):
+        """Call `fn()` with retries and exponential backoff for transient errors.
+
+        Retries on Exception; logs attempt and backs off with jitter.
+        """
+        import random
+
+        attempt = 0
+        while True:
+            try:
+                attempt += 1
+                return fn()
+            except Exception as e:
+                # For some API libraries the exception may contain status code info; try to detect 4xx client errors
+                msg = str(e)
+                transient = True
+                if attempt >= max_attempts:
+                    logger.error(f"❌ Gemini failed after {attempt} attempts: {e}")
+                    raise
+
+                delay = base_delay * (2 ** (attempt - 1))
+                # jitter
+                delay = delay + random.uniform(0, 0.5 * delay)
+                logger.warning(f"[GEMINI] Transient error (attempt {attempt}) - will retry after {delay:.1f}s: {msg}")
+                import time
+
+                time.sleep(delay)
 
     def error_handler(self, e: Exception, context: str):
         logger.error(f"❌ Gemini Error in {context}: {str(e)}")

@@ -35,6 +35,7 @@ def main():
 
         task_map = {
             "transcription": task_transcribe_video,
+            "timeline": task_generate_timeline,
             "timeline_generation": task_generate_timeline,
             "full_pipeline": task_full_pipeline,
         }

@@ -13,7 +13,7 @@ Logging follows the spec prefixes: [TASK] for task-level logs.
 import os
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -28,6 +28,7 @@ from app.services.emotion_service import EmotionService
 from app.services.clip_service import ClipService
 from app.services.voice_service import VoiceService
 from app.services.s3_service import download_file, upload_file
+from app.workers.queue import get_queue, enqueue_in
 
 from app.models.video import Video
 from app.models.job import Job
@@ -58,15 +59,10 @@ def _ensure_local_video(video: Video, video_id: str) -> Optional[str]:
     # Fallback: stream from video.s3_path (presigned URL)
     if getattr(video, "s3_path", None):
         try:
-            import requests
+            from app.services.s3_service import stream_presigned_url
 
             logger.info(f"[TASK] Streaming video from URL to local path: {video.s3_path}")
-            with requests.get(video.s3_path, stream=True, timeout=60) as r:
-                r.raise_for_status()
-                with open(local_video, "wb") as fh:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        if chunk:
-                            fh.write(chunk)
+            stream_presigned_url(video.s3_path, local_video, timeout=120, retries=3)
             return local_video
         except Exception as e:
             logger.exception(f"[TASK] Failed streaming presigned URL: {e}")
@@ -81,10 +77,26 @@ def _start_job(db: Session, video_id: str, task_name: str, s3_path: Optional[str
 
     Returns the Job ORM instance (attached to the session passed in).
     """
-    # Always create a new Job entry for this run. Re-using previous job rows can
-    # cause confusion where completed/failed jobs get re-used and re-marked
-    # in_progress when the same video is processed again (especially if there
-    # are duplicate queue entries). Creating a fresh row preserves history.
+    # Prefer to update an existing enqueued/queued job row so the DB lifecycle
+    # remains: queued -> enqueued -> in_progress -> completed/failed.
+    job = (
+        db.query(Job)
+        .filter(Job.video_id == video_id, Job.task_name == task_name, Job.status.in_(["enqueued", "queued", "retrying"]))
+        .order_by(Job.created_at.asc())
+        .first()
+    )
+
+    if job:
+        job.status = "in_progress"
+        job.started_at = datetime.utcnow()
+        if s3_path:
+            job.s3_path = s3_path
+        db.add(job)
+        db.commit()
+        logger.info(f"[TASK] Updated job {job.id} to in_progress for {task_name}")
+        return job
+
+    # No existing enqueued job found — create a fresh run record.
     job = Job(
         video_id=video_id,
         task_name=task_name,
@@ -95,7 +107,6 @@ def _start_job(db: Session, video_id: str, task_name: str, s3_path: Optional[str
     db.add(job)
     db.commit()
     logger.info(f"[TASK] Created job {job.id} for {task_name}")
-
     return job
 
 
@@ -151,6 +162,9 @@ def task_transcribe_video(video_id: str):
             transcript_url = result.get("transcript_url") if isinstance(result, dict) else None
 
             if not transcript:
+                # Empty transcript — could be a transient Gemini overload or a real empty file.
+                # If the result contains an error key, consider this transient and retry.
+                # Re-enqueue with backoff in such cases.
                 raise RuntimeError("empty transcript")
 
             # ensure transcript_url exists (upload if not provided)
@@ -168,6 +182,9 @@ def task_transcribe_video(video_id: str):
                     logger.exception(f"[TASK] Failed uploading transcript: {e}")
                     transcript_url = None
 
+            if not transcript_url:
+                raise RuntimeError("failed to upload transcript to S3")
+
             # persist transcript into video row
             try:
                 video.transcript = transcript
@@ -181,7 +198,31 @@ def task_transcribe_video(video_id: str):
             logger.info(f"[TASK] Completed task transcription, result_path={transcript_url}")
         except Exception as e:
             logger.exception(f"[TASK] Transcription task error: {e}")
-            _finish_job_failure(db, job, str(e))
+
+            # detect transient Gemini overloads / network issues and schedule retry
+            msg = str(e).lower()
+            transient = False
+            for token in ("503", "unavailable", "overload", "timeout", "temporar"):
+                if token in msg:
+                    transient = True
+                    break
+
+            if transient:
+                try:
+                    # mark job as retrying and schedule it to run again after a delay
+                    job.status = "queued"
+                    db.add(job)
+                    db.commit()
+                    # schedule re-enqueue after 60s
+                    q = get_queue()
+                    q.enqueue_in(timedelta(seconds=60), task_transcribe_video, video_id)
+                    logger.info(f"[TASK] Detected transient error; scheduled retry for video {video_id} in 60s")
+                except Exception:
+                    db.rollback()
+                    logger.exception("[TASK] Failed to schedule retry; recording failure")
+                    _finish_job_failure(db, job, str(e))
+            else:
+                _finish_job_failure(db, job, str(e))
     finally:
         db.close()
         logger.info(f"[TASK] Transcription task duration: {time.time() - t0:.2f}s")
@@ -195,16 +236,23 @@ def task_generate_timeline(video_id: str):
     db = SessionLocal()
     job = None
     try:
+        job = _start_job(db, video_id, "timeline_generation", s3_path=None)  # s3_path will be set if video found
+
         video = db.query(Video).filter(Video.id == video_id).first()
         if not video:
             logger.error(f"[TASK] Video not found: {video_id}")
+            _finish_job_failure(db, job, "video not found")
             return
+
+        # Update job s3_path
+        job.s3_path = getattr(video, "s3_path", None)
+        db.add(job)
+        db.commit()
 
         if not getattr(video, "transcript", None):
             logger.error(f"[TASK] No transcript available for video {video_id}")
+            _finish_job_failure(db, job, "no transcript available")
             return
-
-        job = _start_job(db, video_id, "timeline_generation", s3_path=getattr(video, "s3_path", None))
 
         try:
             logger.info("[TASK] Running TimelineService.generate_timeline...")
@@ -220,7 +268,31 @@ def task_generate_timeline(video_id: str):
             logger.info(f"[TASK] Completed timeline task, result_path={timeline_url}")
         except Exception as e:
             logger.exception(f"[TASK] Timeline task error: {e}")
-            _finish_job_failure(db, job, str(e))
+
+            # detect transient Gemini overloads / network issues and schedule retry
+            msg = str(e).lower()
+            transient = False
+            for token in ("503", "unavailable", "overload", "timeout", "temporar"):
+                if token in msg:
+                    transient = True
+                    break
+
+            if transient:
+                try:
+                    # mark job as retrying and schedule it to run again after a delay
+                    job.status = "queued"
+                    db.add(job)
+                    db.commit()
+                    # schedule re-enqueue after 60s
+                    q = get_queue()
+                    q.enqueue_in(timedelta(seconds=60), task_generate_timeline, video_id)
+                    logger.info(f"[TASK] Detected transient error; scheduled retry for timeline {video_id} in 60s")
+                except Exception:
+                    db.rollback()
+                    logger.exception("[TASK] Failed to schedule retry; recording failure")
+                    _finish_job_failure(db, job, str(e))
+            else:
+                _finish_job_failure(db, job, str(e))
     finally:
         db.close()
         logger.info(f"[TASK] Timeline task duration: {time.time() - t0:.2f}s")
@@ -228,52 +300,116 @@ def task_generate_timeline(video_id: str):
 
 def task_full_pipeline(video_id: str):
     """Run transcription -> timeline -> emotion -> highlights sequentially."""
+    t0 = time.time()
     logger.info(f"[TASK] Starting FULL pipeline for video_id={video_id}")
 
-    # Run transcription
-    task_transcribe_video(video_id)
-
-    # Run timeline
-    task_generate_timeline(video_id)
-
-    # Run emotion analysis and highlight extraction under their own DB sessions
     db = SessionLocal()
+    job = None
     try:
+        job = _start_job(db, video_id, "full_pipeline", s3_path=None)  # s3_path will be set if video found
+
         video = db.query(Video).filter(Video.id == video_id).first()
         if not video:
-            logger.error(f"[TASK] Video not found during full pipeline: {video_id}")
+            logger.error(f"[TASK] Video not found: {video_id}")
+            _finish_job_failure(db, job, "video not found")
             return
 
-        logger.info("[TASK] Running emotion analysis...")
-        try:
-            local_video = _ensure_local_video(video, video_id)
-            if not local_video:
-                logger.error("[TASK] Missing local video for emotion analysis")
-            else:
-                emo_service = EmotionService()
-                emo_url = emo_service.process_emotion_for_video(local_video, video_id)
-                logger.info(f"[TASK] Emotion result: {emo_url}")
-        except Exception:
-            logger.exception("[TASK] Emotion step failed")
+        # Update job s3_path
+        job.s3_path = getattr(video, "s3_path", None)
+        db.add(job)
+        db.commit()
 
-        logger.info("[TASK] Extracting highlight clips...")
+        # Run transcription
+        task_transcribe_video(video_id)
+
+        # Run timeline
+        task_generate_timeline(video_id)
+
+        # Run emotion analysis and highlight extraction under their own DB sessions
+        db_inner = SessionLocal()
         try:
-            clip_service = ClipService()
-            timeline_service = TimelineService()
-            timeline = timeline_service.fetch_timeline(db, video_id)
-            if timeline and timeline.get("segments"):
-                for seg in timeline.get("segments", []):
+            logger.info("[TASK] Running emotion analysis...")
+            try:
+                local_video = _ensure_local_video(video, video_id)
+                if not local_video:
+                    logger.error("[TASK] Missing local video for emotion analysis")
+                else:
+                    # Create a DB job row for emotion analysis
+                    emo_job = _start_job(db_inner, video_id, "emotion_analysis", s3_path=getattr(video, "s3_path", None))
                     try:
-                        if seg.get("priority", 1) >= 4:
-                            start = float(seg.get("start_time", 0.0))
-                            end = float(seg.get("end_time", start + 5.0))
-                            res = clip_service.extract_clip(video_id, start, end, db)
-                            logger.info(f"[TASK] Extracted highlight clip: {res}")
-                    except Exception:
-                        logger.exception("[TASK] Failed to extract highlight clip")
-        except Exception:
-            logger.exception("[TASK] Clip extraction step failed")
+                        emo_service = EmotionService()
+                        emo_url = emo_service.process_emotion_for_video(local_video, video_id)
+                        if emo_url:
+                            _finish_job_success(db_inner, emo_job, emo_url)
+                            logger.info(f"[TASK] Emotion result: {emo_url}")
+                        else:
+                            _finish_job_failure(db_inner, emo_job, "emotion analysis returned no result")
+                    except Exception as e:
+                        logger.exception("[TASK] Emotion step failed")
+                        _finish_job_failure(db_inner, emo_job, str(e))
+            except Exception:
+                logger.exception("[TASK] Emotion step failed")
 
+            logger.info("[TASK] Extracting highlight clips...")
+            try:
+                clip_service = ClipService()
+                timeline_service = TimelineService()
+                timeline = timeline_service.fetch_timeline(db_inner, video_id)
+                if timeline and timeline.get("segments"):
+                    for seg in timeline.get("segments", []):
+                        try:
+                            if seg.get("priority", 1) >= 4:
+                                start = float(seg.get("start_time", 0.0))
+                                end = float(seg.get("end_time", start + 5.0))
+                                # Create a DB job row per clip extraction
+                                clip_job = _start_job(db_inner, video_id, "clip_extraction", s3_path=getattr(video, "s3_path", None))
+                                try:
+                                    res = clip_service.extract_clip(video_id, start, end, db_inner)
+                                    logger.info(f"[TASK] Extracted highlight clip: {res}")
+                                    if isinstance(res, dict) and res.get("success"):
+                                        clip_url = res.get("clip_url") or res.get("output_url")
+                                        _finish_job_success(db_inner, clip_job, clip_url)
+                                    else:
+                                        _finish_job_failure(db_inner, clip_job, str(res))
+                                except Exception as e:
+                                    logger.exception("[TASK] Failed to extract highlight clip")
+                                    _finish_job_failure(db_inner, clip_job, str(e))
+                        except Exception:
+                            logger.exception("[TASK] Failed to extract highlight clip")
+            except Exception:
+                logger.exception("[TASK] Clip extraction step failed")
+
+        finally:
+            db_inner.close()
+
+        _finish_job_success(db, job, None)
+        logger.info(f"[TASK] Completed full pipeline")
+    except Exception as e:
+        logger.exception(f"[TASK] Full pipeline error: {e}")
+
+        # detect transient errors and retry
+        msg = str(e).lower()
+        transient = False
+        for token in ("503", "unavailable", "overload", "timeout", "temporar"):
+            if token in msg:
+                transient = True
+                break
+
+        if transient and job:
+            try:
+                job.status = "queued"
+                db.add(job)
+                db.commit()
+                q = get_queue()
+                q.enqueue_in(timedelta(seconds=60), task_full_pipeline, video_id)
+                logger.info(f"[TASK] Detected transient error; scheduled retry for full pipeline {video_id} in 60s")
+            except Exception:
+                db.rollback()
+                logger.exception("[TASK] Failed to schedule retry; recording failure")
+                _finish_job_failure(db, job, str(e))
+        else:
+            if job:
+                _finish_job_failure(db, job, str(e))
     finally:
         db.close()
-        logger.info(f"[TASK] Full pipeline completed for {video_id}")
+        logger.info(f"[TASK] Full pipeline duration: {time.time() - t0:.2f}s")
